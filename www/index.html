@@ -1,1 +1,181 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>الغميضة</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+body{margin:0;font-family:sans-serif;background:#10243a;color:#fff;text-align:center}
+section{padding:24px 16px}
+input,button{box-sizing:border-box;width:100%;padding:14px;margin:6px 0;border:0;border-radius:10px;font-size:18px}
+button{background:#ffd23f;color:#10243a;font-weight:bold}
+#map{height:58vh}
+#status{font-size:20px;min-height:56px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="home">
+  <h1>الغميضة</h1>
+  <p>ستشارك موقعك مع لاعبي غرفتك أثناء الجولة فقط.</p>
+  <input id="name" maxlength="20" placeholder="اسمك">
+  <button id="create">إنشاء غرفة</button>
+  <input id="code" maxlength="6" placeholder="رمز الغرفة">
+  <button id="join">انضمام</button>
+</section>
+<section id="lobby" hidden>
+  <h2>رمز الغرفة: <span id="roomCode" dir="ltr"></span></h2>
+  <div id="list"></div>
+  <input id="count" type="number" min="1" value="1" aria-label="عدد المطاردين">
+  <button id="start">ابدأ الجولة (اختر عدد المطاردين)</button>
+</section>
+<div id="game" hidden>
+  <section id="status"></section>
+  <div id="map"></div>
+  <section><button id="caught">تم الإمساك بي</button></section>
+</div>
 
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getDatabase,ref,get,set,update,remove,onValue,onDisconnect,serverTimestamp}
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+const app = initializeApp({
+  apiKey:"AIzaSyBvozQRpKBPYVcfmR1mTvbY-RISiHe2Ho8",
+  authDomain:"hide-and-seek-685ee.firebaseapp.com",
+  databaseURL:"https://hide-and-seek-685ee-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId:"hide-and-seek-685ee",
+  appId:"1:1058072971469:web:77776a41e025f9bc84c184"
+});
+const db = getDatabase(app), auth = getAuth(app);
+const $ = id => document.getElementById(id);
+const EVERY = 300000, SHOW = 60000, ROUND = 20*60000; // كل 5 دقائق، لمدة دقيقة، الجولة 20 دقيقة
+
+let uid, code, meta, players = {}, offset = 0, pos, map, centered;
+let seekers = {}, hiders = {}, stopHiders, markers = {}, lastSent = 0, shared;
+const R = path => ref(db, `rooms/${code}/${path}`);
+const fail = e => alert("حدث خطأ: " + e.message);
+
+async function enter(create){
+  const name = $("name").value.trim();
+  if(!name) return alert("اكتب اسمك");
+  uid = (await signInAnonymously(auth)).user.uid;
+  code = create ? Math.random().toString(36).slice(2,8).toUpperCase()
+                : $("code").value.trim().toUpperCase();
+  if(!/^[A-Z0-9]{6}$/.test(code)) return alert("رمز غير صحيح");
+  if(create) await set(R("meta"), {host:uid, status:"lobby"});
+  const m = (await get(R("meta"))).val();
+  if(!m || m.status !== "lobby") return alert("الغرفة غير موجودة أو بدأت الجولة");
+  await set(R(`players/${uid}`), {name, role:"hider"});
+
+  $("home").hidden = true;
+  $("roomCode").textContent = code;
+  onValue(ref(db,".info/serverTimeOffset"), s => offset = s.val() || 0);
+  onValue(R("meta"), s => { meta = s.val(); tick(); });
+  onValue(R("players"), s => { players = s.val() || {}; tick(); });
+  onValue(R("seekerLoc"), s => { seekers = s.val() || {}; draw(); });
+  navigator.geolocation.watchPosition(
+    p => { pos = {lat:p.coords.latitude, lng:p.coords.longitude}; send(); },
+    () => alert("فعّل الموقع (GPS) واسمح للتطبيق باستخدامه"),
+    {enableHighAccuracy:true});
+  navigator.wakeLock?.request("screen").catch(()=>{});
+  setInterval(tick, 1000);
+}
+
+function clock(){
+  const t = meta?.start ? Date.now() + offset - meta.start : 0;
+  const hidersLeft = Object.values(players).some(p => p.role === "hider");
+  const playing = meta?.status === "playing";
+  const over = playing && (t >= ROUND || !hidersLeft);
+  return {t, playing, over, hidersLeft,
+          live: playing && !over,
+          visible: playing && !over && t >= EVERY && t % EVERY < SHOW};
+}
+
+// المطاردون يرسلون دائماً، والمختبئون فقط في دقيقة الظهور
+function send(force){
+  if(!code || !players[uid]) return;
+  const c = clock(), role = players[uid].role;
+  const target = !c.live ? null : role === "seeker" ? "seekerLoc" : c.visible ? "hiderLoc" : null;
+  if(shared && shared !== target){ remove(R(`${shared}/${uid}`)).catch(()=>{}); shared = null; }
+  if(!target || !pos || (!force && shared === target && Date.now() - lastSent < 4000)) return;
+  shared = target; lastSent = Date.now();
+  onDisconnect(R(`${target}/${uid}`)).remove();
+  set(R(`${target}/${uid}`), pos).catch(()=>{ shared = null; });
+}
+
+function tick(){
+  if(!meta) return;
+  const c = clock(), me = players[uid];
+  $("lobby").hidden = c.playing;
+  $("game").hidden = !c.playing;
+  $("list").textContent = Object.values(players).map(p => p.name).join("، ");
+  $("start").hidden = $("count").hidden = meta.host !== uid;
+  send();
+
+  const watch = c.visible && me?.role === "seeker";
+  if(watch && !stopHiders){
+    stopHiders = onValue(R("hiderLoc"),
+      s => { hiders = s.val() || {}; draw(); },
+      () => { stopHiders = null; }); // يعيد المحاولة في الثانية التالية
+  }
+  if(!watch && stopHiders){ stopHiders(); stopHiders = null; hiders = {}; draw(); }
+
+  if(!c.playing) return;
+  if(!map){
+    map = L.map("map").setView([0,0], 2);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      {maxZoom:19, attribution:"© OpenStreetMap"}).addTo(map);
+  }
+  if(pos && !centered){ map.setView([pos.lat,pos.lng], 17); centered = true; }
+  const left = Math.ceil((EVERY - c.t % EVERY) / 1000);
+  const time = `${Math.floor(left/60)}:${String(left%60).padStart(2,"0")}`;
+  let text = me?.role === "seeker" ? "أنت مطارد" : "أنت مختبئ";
+  if(c.over) text = c.hidersLeft ? "انتهى الوقت: فاز المختبئون" : "أمسكتم الجميع: فاز المطاردون";
+  else if(c.visible) text += "<br>مواقع المختبئين ظاهرة الآن!";
+  else if(left <= 30) text += `<br>تنبيه: الظهور بعد ${left} ثانية`;
+  else text += `<br>ظهور المختبئين بعد ${time}`;
+  $("status").innerHTML = text;
+  $("caught").hidden = c.over || me?.role !== "hider";
+  draw();
+}
+
+function draw(){
+  if(!map) return;
+  const c = clock(), all = {};
+  if(c.live){
+    for(const id in seekers) all[id] = [seekers[id], "red"];
+    if(c.visible) for(const id in hiders) all[id] = [hiders[id], "blue"];
+    if(pos) all[uid] = [pos, "lime"];
+  }
+  for(const id in markers) if(!all[id]){ markers[id].remove(); delete markers[id]; }
+  for(const id in all){
+    const [p, color] = all[id];
+    if(!markers[id]){
+      const label = document.createElement("span");
+      label.textContent = players[id]?.name || "";
+      markers[id] = L.circleMarker(p, {radius:10}).addTo(map).bindTooltip(label, {permanent:true});
+    }
+    markers[id].setLatLng(p).setStyle({color});
+  }
+}
+
+$("create").onclick = () => enter(true).catch(fail);
+$("join").onclick = () => enter(false).catch(fail);
+$("start").onclick = () => {
+  const ids = Object.keys(players), n = Number($("count").value);
+  if(ids.length < 2 || n < 1 || n >= ids.length) return alert("تحتاج لاعبين على الأقل، ومختبئاً واحداً على الأقل");
+  const changes = {"meta/status":"playing", "meta/start":serverTimestamp()};
+  ids.sort(() => Math.random() - .5).forEach((id,i) => changes[`players/${id}/role`] = i < n ? "seeker" : "hider");
+  update(ref(db, `rooms/${code}`), changes).catch(fail);
+};
+$("caught").onclick = () => {
+  if(confirm("هل أمسكوك فعلاً؟"))
+    set(R(`players/${uid}/role`), "seeker").then(() => send(true)).catch(fail);
+};
+</script>
+</body>
+</html>
